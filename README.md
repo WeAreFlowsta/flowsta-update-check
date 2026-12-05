@@ -6,6 +6,8 @@ A release manifest names one release of one app on one channel: its version, eve
 
 Flowsta's apps use it beside Tauri's updater: the updater's own signature proves the file came from the release build, and the manifest proves a person the app trusts approved this release for this channel. Other developers can use the same format with their own app id and signers.
 
+A manifest can be signed by more than one identity. The first signature is the `signature` member; later ones are listed in `signature.also` as `{ signer, sig }`, all over the same statement. `Trust::needed` says how many different trusted identities must have signed: `1` when any one is enough. An app built before this still reads such a manifest and checks its first signature.
+
 ## The manifest
 
 ```json
@@ -64,7 +66,7 @@ const SIGNERS: &[&str] = &["did:flowsta:uhCAk..."];
 
 let release = check(
     &manifest_bytes,
-    &Trust { app: "com.example.app", channel: "stable", signers: SIGNERS },
+    &Trust { app: "com.example.app", channel: "stable", signers: SIGNERS, needed: 1 },
     &Installed { version: env!("CARGO_PKG_VERSION"), last_sequence, rollout_ticket },
 )?;
 if let Some(file) = release.file("windows-x86_64", "nsis") {

@@ -1,4 +1,6 @@
 use super::*;
+use base64::Engine as _;
+use flowsta_manifest::did_key;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 
@@ -49,7 +51,7 @@ fn installed(version: &str) -> Installed<'_> {
 fn checked(m: &[u8], version: &str) -> Result<Release, Refused> {
     let s = signers();
     let refs: Vec<&str> = s.iter().map(String::as_str).collect();
-    check(m, &Trust { app: "com.solar.yourowai", channel: "stable", signers: &refs }, &installed(version))
+    check(m, &Trust { app: "com.solar.yourowai", channel: "stable", signers: &refs, needed: 1 }, &installed(version))
 }
 
 #[test]
@@ -103,7 +105,7 @@ fn replays_downgrades_skipped_releases_and_the_rollout_are_refused() {
     let m = signed(body(), &key(7));
     let s = signers();
     let refs: Vec<&str> = s.iter().map(String::as_str).collect();
-    let trust = Trust { app: "com.solar.yourowai", channel: "stable", signers: &refs };
+    let trust = Trust { app: "com.solar.yourowai", channel: "stable", signers: &refs, needed: 1 };
     let at = |version, last_sequence, rollout_ticket| check(&m, &trust, &Installed { version, last_sequence, rollout_ticket });
     assert_eq!(at("0.9.1", Some(12), 5).unwrap_err(), Refused::Replayed { sequence: 12, last: 12 });
     assert!(at("0.9.1", None, 5).is_ok(), "a first check has no sequence yet");
@@ -120,9 +122,12 @@ fn replays_downgrades_skipped_releases_and_the_rollout_are_refused() {
 #[test]
 fn a_manifest_that_could_hash_differently_or_mislead_is_refused_for_its_shape() {
     let refused = |edit: &dyn Fn(&mut Value)| {
-        let mut m = body();
+        // Signed while still well formed, then changed: a statement cannot
+        // be made for some of these, and the shape is refused before the
+        // signature is looked at.
+        let mut m: Value = serde_json::from_slice(&signed(body(), &key(7))).unwrap();
         edit(&mut m);
-        match checked(&signed(m, &key(7)), "0.9.1") {
+        match checked(&serde_json::to_vec(&m).unwrap(), "0.9.1") {
             Err(Refused::Shape(why)) => why,
             other => panic!("{other:?}"),
         }
@@ -229,4 +234,65 @@ fn an_app_without_holochain_leaves_the_block_out() {
         m["holochain"] = bad.clone();
         assert!(matches!(checked(&signed(m, &key(7)), "0.9.1"), Err(Refused::Shape(_))), "{bad}");
     }
+}
+
+// ---- More than one signer ----
+
+/// Signed by each key in turn: the first in `signature`, the rest in `signature.also`.
+fn signed_by_all(mut m: Value, keys: &[&SigningKey]) -> Vec<u8> {
+    let st = statement(&m).unwrap();
+    for k in keys {
+        let sig = base64::engine::general_purpose::STANDARD.encode(k.sign(st.as_bytes()).to_bytes());
+        flowsta_manifest::attach(flowsta_manifest::Kind::Release, &mut m, &did(k), &sig).unwrap();
+    }
+    serde_json::to_vec(&m).unwrap()
+}
+
+fn needing(m: &[u8], needed: usize) -> Result<Release, Refused> {
+    let s = signers();
+    let refs: Vec<&str> = s.iter().map(String::as_str).collect();
+    check(m, &Trust { app: "com.solar.yourowai", channel: "stable", signers: &refs, needed }, &installed("0.9.1"))
+}
+
+#[test]
+fn two_signers_pass_an_app_that_asks_for_two_and_one_that_asks_for_one() {
+    let (a, b) = (key(7), key(8));
+    let m = signed_by_all(body(), &[&a, &b]);
+    let release = needing(&m, 2).unwrap();
+    assert_eq!(release.signers, vec![did(&a), did(&b)]);
+    assert_eq!(release.signer, did(&a));
+    assert_eq!(needing(&m, 1).unwrap().signers.len(), 2);
+}
+
+#[test]
+fn one_signer_does_not_pass_an_app_that_asks_for_two() {
+    let m = signed(body(), &key(7));
+    assert_eq!(needing(&m, 2).unwrap_err(), Refused::NotEnough { signed: 1, needed: 2 });
+    // The same person twice is still one.
+    let mut v: Value = serde_json::from_slice(&m).unwrap();
+    v["signature"]["also"] = json!([{ "signer": v["signature"]["signer"], "sig": v["signature"]["sig"] }]);
+    assert_eq!(needing(&serde_json::to_vec(&v).unwrap(), 2).unwrap_err(), Refused::NotEnough { signed: 1, needed: 2 });
+}
+
+#[test]
+fn a_trusted_signer_listed_after_a_stranger_is_found() {
+    let (stranger, b) = (key(1), key(8));
+    let release = needing(&signed_by_all(body(), &[&stranger, &b]), 1).unwrap();
+    assert_eq!(release.signer, did(&b), "the signer reported is one this app trusts");
+    assert_eq!(release.signers, vec![did(&b)]);
+}
+
+#[test]
+fn an_app_set_up_wrongly_refuses_instead_of_passing() {
+    let m = signed(body(), &key(7));
+    assert!(matches!(needing(&m, 0).unwrap_err(), Refused::Trust(_)));
+    assert!(matches!(needing(&m, 3).unwrap_err(), Refused::Trust(_)));
+    assert!(matches!(check(&m, &Trust { app: "com.solar.yourowai", channel: "stable", signers: &[], needed: 1 }, &installed("0.9.1")).unwrap_err(), Refused::Trust(_)));
+}
+
+#[test]
+fn a_manifest_without_its_statement_is_still_refused() {
+    let mut v: Value = serde_json::from_slice(&signed(body(), &key(7))).unwrap();
+    v["signature"].as_object_mut().unwrap().remove("statement");
+    assert_eq!(needing(&serde_json::to_vec(&v).unwrap(), 1).unwrap_err(), Refused::Signature);
 }
