@@ -12,13 +12,19 @@
 //! hash taken over the manifest's canonical JSON without its `signature`
 //! member (object keys sorted, no whitespace, integers only).
 //!
+//! A manifest can be signed by more than one identity: the first signature
+//! is the `signature` member, later ones are listed in `signature.also`,
+//! all over the same statement. [`Trust::needed`] says how many different
+//! trusted identities must have signed. The statement and the signature
+//! rule come from the `flowsta-manifest` crate, shared with the other
+//! checkers.
+//!
 //! [`check`] applies the rules in order: the shape, the app, the channel, the
 //! signer and signature, the sequence (no replay), the version (no
 //! downgrade), the version to update from, and the rollout share. After the
 //! download, [`check_file`] compares the file's size and SHA-256 with its
 //! entry.
 
-use base64::Engine as _;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -39,9 +45,11 @@ pub struct Trust<'a> {
     pub app: &'a str,
     /// The channel this install follows (`stable`, `beta`, ...).
     pub channel: &'a str,
-    /// The identities allowed to sign, as `did:flowsta:uhCAk...`; any one
-    /// signature is enough.
+    /// The identities allowed to sign, as `did:flowsta:uhCAk...`.
     pub signers: &'a [&'a str],
+    /// How many different identities from `signers` must have signed: 1
+    /// when any one signature is enough.
+    pub needed: usize,
 }
 
 /// What this install is and has seen.
@@ -110,8 +118,11 @@ pub struct Release {
     /// Empty for a release that names none (every release before the field
     /// existed).
     pub parts: Vec<Part>,
-    /// The identity whose signature verified.
+    /// The first trusted identity whose signature verified.
     pub signer: String,
+    /// Every trusted identity whose signature verified, in the manifest's
+    /// order.
+    pub signers: Vec<String>,
 }
 
 impl Release {
@@ -139,6 +150,10 @@ pub enum Refused {
     Signer(String),
     /// The signature does not verify, or the statement does not match the body.
     Signature,
+    /// Fewer trusted identities signed than this app asks for.
+    NotEnough { signed: usize, needed: usize },
+    /// The app's own list of signers is set up wrongly.
+    Trust(String),
     /// Not newer than a manifest already accepted: a replay.
     Replayed { sequence: u64, last: u64 },
     /// Not newer than the installed version: the updater never downgrades.
@@ -160,6 +175,8 @@ impl std::fmt::Display for Refused {
             Refused::OtherChannel(channel) => write!(f, "a manifest for the {channel} channel"),
             Refused::Signer(signer) => write!(f, "signed by an identity this app does not trust ({signer})"),
             Refused::Signature => write!(f, "the signature does not verify"),
+            Refused::NotEnough { signed, needed } => write!(f, "signed by {signed} trusted identities, {needed} needed"),
+            Refused::Trust(why) => write!(f, "this app's trusted signers are set up wrongly: {why}"),
             Refused::Replayed { sequence, last } => write!(f, "sequence {sequence} is not newer than {last}"),
             Refused::NotNewer { version, installed } => write!(f, "{version} is not newer than the installed {installed}"),
             Refused::InstallFirst(from) => write!(f, "this release updates from {from} or later: install {from} first"),
@@ -176,47 +193,16 @@ impl std::error::Error for Refused {}
 /// signing side's (the Vault's `/sign-release-manifest` and the node agent's
 /// `canonical.mjs`).
 pub fn canonical_json(v: &Value, out: &mut String) {
-    match v {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                out.push(':');
-                canonical_json(&map[*k], out);
-            }
-            out.push('}');
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canonical_json(item, out);
-            }
-            out.push(']');
-        }
-        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
-    }
+    out.push_str(&flowsta_manifest::canonical_json(v));
 }
 
 /// The statement a manifest's signature covers. `manifest` may carry its
 /// `signature` member; it is left out of the hash.
 pub fn statement(manifest: &Value) -> Result<String, Refused> {
-    let mut body = manifest.as_object().ok_or_else(|| Refused::Shape("not an object".into()))?.clone();
-    body.remove("signature");
-    let field = |k: &str| body.get(k).and_then(|v| v.as_str()).map(str::to_string);
-    let app = field("app").ok_or_else(|| Refused::Shape("app missing".into()))?;
-    let channel = field("channel").ok_or_else(|| Refused::Shape("channel missing".into()))?;
-    let sequence = body.get("sequence").and_then(|s| s.as_u64()).ok_or_else(|| Refused::Shape("sequence missing".into()))?;
-    let mut canon = String::new();
-    canonical_json(&Value::Object(body), &mut canon);
-    Ok(format!("{STATEMENT_PREFIX}:{app}:{channel}:{sequence}:{}", hex::encode(Sha256::digest(canon.as_bytes()))))
+    flowsta_manifest::statement(flowsta_manifest::Kind::Release, manifest).map_err(|e| match e {
+        flowsta_manifest::Refused::Shape(why) => Refused::Shape(why),
+        other => Refused::Shape(other.to_string()),
+    })
 }
 
 /// Compare two versions: `major.minor.patch` numerically, a release above
@@ -272,18 +258,6 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// The Ed25519 key inside a `did:flowsta:uhCAk...` identity (a Holochain
-/// agent key: base64url of a 3-byte prefix, the 32-byte key and a 4-byte
-/// location).
-fn did_key(did: &str) -> Option<[u8; 32]> {
-    let encoded = did.strip_prefix("did:flowsta:")?.strip_prefix('u')?;
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
-    if raw.len() != 39 || raw[..3] != [0x84, 0x20, 0x24] {
-        return None;
-    }
-    raw[3..35].try_into().ok()
-}
-
 fn first_non_integer(v: &Value, path: &str) -> Option<String> {
     match v {
         Value::Number(n) if !(n.is_i64() || n.is_u64()) => Some(path.to_string()),
@@ -312,7 +286,7 @@ fn is_version(s: &str) -> bool {
 }
 
 /// Read and check a manifest's shape (rule 1).
-fn parse(manifest: &Value) -> Result<(Release, String, String), Refused> {
+fn parse(manifest: &Value) -> Result<Release, Refused> {
     let shape = |why: String| Refused::Shape(why);
     let obj = manifest.as_object().ok_or_else(|| shape("not an object".into()))?;
     let mut body = obj.clone();
@@ -394,8 +368,11 @@ fn parse(manifest: &Value) -> Result<(Release, String, String), Refused> {
     }
     let sig = obj.get("signature").and_then(|s| s.as_object()).ok_or_else(|| shape("signature missing".into()))?;
     let signer = sig.get("signer").and_then(|v| v.as_str()).ok_or_else(|| shape("signature.signer missing".into()))?.to_string();
-    let sig_b64 = sig.get("sig").and_then(|v| v.as_str()).ok_or_else(|| shape("signature.sig missing".into()))?.to_string();
-    let claimed = sig.get("statement").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    sig.get("sig").and_then(|v| v.as_str()).ok_or_else(|| shape("signature.sig missing".into()))?;
+    // A release manifest has always carried its statement; one without is refused.
+    if sig.get("statement").and_then(|v| v.as_str()).is_none() {
+        return Err(Refused::Signature);
+    }
     let release = Release {
         app: app.into(),
         channel: channel.into(),
@@ -411,8 +388,9 @@ fn parse(manifest: &Value) -> Result<(Release, String, String), Refused> {
         kit,
         parts,
         signer,
+        signers: Vec::new(),
     };
-    Ok((release, sig_b64, claimed))
+    Ok(release)
 }
 
 /// Check a manifest (its JSON bytes) against what the app trusts and what
@@ -420,24 +398,33 @@ fn parse(manifest: &Value) -> Result<(Release, String, String), Refused> {
 /// still goes through [`check_file`] before it is installed.
 pub fn check(manifest: &[u8], trust: &Trust, installed: &Installed) -> Result<Release, Refused> {
     let value: Value = serde_json::from_slice(manifest).map_err(|e| Refused::Shape(format!("not JSON: {e}")))?;
-    let (release, sig_b64, claimed) = parse(&value)?;
+    let mut release = parse(&value)?;
     if release.app != trust.app {
         return Err(Refused::OtherApp(release.app));
     }
     if release.channel != trust.channel {
         return Err(Refused::OtherChannel(release.channel));
     }
-    if !trust.signers.contains(&release.signer.as_str()) {
-        return Err(Refused::Signer(release.signer));
-    }
-    let key = did_key(&release.signer).ok_or(Refused::Signature)?;
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|_| Refused::Signature)?;
-    let sig = base64::engine::general_purpose::STANDARD.decode(sig_b64).map_err(|_| Refused::Signature)?;
-    let sig = ed25519_dalek::Signature::from_slice(&sig).map_err(|_| Refused::Signature)?;
-    let expected = statement(&value)?;
-    if claimed != expected || key.verify_strict(expected.as_bytes(), &sig).is_err() {
-        return Err(Refused::Signature);
-    }
+    let verified = match flowsta_manifest::verify(flowsta_manifest::Kind::Release, &value, trust.signers, trust.needed) {
+        Ok(verified) => verified,
+        Err(flowsta_manifest::Refused::NotEnough { signed, needed }) => {
+            // The words an app showed before stay for the plain case: a
+            // manifest nobody trusted signed, or a signature that fails.
+            let named = flowsta_manifest::signatures(&value).map(|all| all.iter().any(|s| trust.signers.contains(&s.signer.as_str()))).unwrap_or(false);
+            return Err(if !named {
+                Refused::Signer(release.signer)
+            } else if needed == 1 {
+                Refused::Signature
+            } else {
+                Refused::NotEnough { signed, needed }
+            });
+        }
+        Err(flowsta_manifest::Refused::Trust(why)) => return Err(Refused::Trust(why)),
+        Err(flowsta_manifest::Refused::Shape(why)) => return Err(Refused::Shape(why)),
+        Err(_) => return Err(Refused::Signature),
+    };
+    release.signer = verified.signers[0].clone();
+    release.signers = verified.signers;
     if let Some(last) = installed.last_sequence {
         if release.sequence <= last {
             return Err(Refused::Replayed { sequence: release.sequence, last });
